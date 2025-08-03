@@ -3,7 +3,6 @@ const { google } = require("googleapis");
 const fs = require("fs");
 const axios = require("axios");
 const path = require("path");
-const express = require("express");
 
 const bot = new Telegraf(process.env.BOT_TOKEN);
 const MY_TELEGRAM_ID = parseInt(process.env.MY_TELEGRAM_ID);
@@ -108,7 +107,7 @@ async function uploadFileWithProgress(ctx, filePath, fileName, progressMsgId) {
   });
 }
 
-// Single handler for all file types (including forwarded files)
+// Handle messages with file uploads
 bot.on("message", async (ctx) => {
   try {
     let fileId, fileName;
@@ -137,7 +136,7 @@ bot.on("message", async (ctx) => {
       fileId = ctx.message.video_note.file_id;
       fileName = `video_note_${ctx.message.video_note.file_unique_id}.mp4`;
     } else {
-      return; // no file detected, ignore
+      return; // Skip if no supported file
     }
 
     const progressMsg = await ctx.reply("⬇️ در حال دانلود فایل...");
@@ -145,7 +144,6 @@ bot.on("message", async (ctx) => {
     const fileLink = await ctx.telegram.getFileLink(fileId);
     const tempPath = path.join(__dirname, fileName);
 
-    // دانلود با پیشرفت
     await downloadFileWithProgress(
       ctx,
       fileLink.href,
@@ -153,7 +151,6 @@ bot.on("message", async (ctx) => {
       progressMsg.message_id,
     );
 
-    // آپلود با پیشرفت
     await ctx.telegram.editMessageText(
       ctx.chat.id,
       progressMsg.message_id,
@@ -183,8 +180,13 @@ bot.on("message", async (ctx) => {
   }
 });
 
-bot.launch();
-
-const expressApp = express();
-expressApp.get("/", (req, res) => res.send("Bot is running on Replit!"));
-expressApp.listen(3000, () => console.log("Web server live on port 3000"));
+// Launch bot with polling (no Express, no Webhook)
+(async () => {
+  try {
+    await bot.telegram.deleteWebhook(); // این خط باعث جلوگیری از ارور 409 میشه
+    await bot.launch();
+    console.log("🤖 Bot launched with polling");
+  } catch (err) {
+    console.error("❌ Bot failed to launch:", err);
+  }
+})();
