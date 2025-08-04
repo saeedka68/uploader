@@ -189,4 +189,15 @@ bot.on("message", async (ctx) => {
   } catch (err) {
     console.error("❌ Bot failed to launch:", err);
   }
+  const http = require("http");
+
+const port = process.env.PORT || 3000;
+
+http.createServer((req, res) => {
+  res.writeHead(200, { "Content-Type": "text/plain" });
+  res.end("Bot is running\n");
+}).listen(port);
+
+console.log(`🌐 Keep-alive server is running on port ${port}`);
+
 })();
