@@ -3,6 +3,7 @@ const { google } = require("googleapis");
 const fs = require("fs");
 const axios = require("axios");
 const path = require("path");
+const http = require("http");
 
 const bot = new Telegraf(process.env.BOT_TOKEN);
 const MY_TELEGRAM_ID = parseInt(process.env.MY_TELEGRAM_ID);
@@ -183,21 +184,18 @@ bot.on("message", async (ctx) => {
 // Launch bot with polling (no Express, no Webhook)
 (async () => {
   try {
-    await bot.telegram.deleteWebhook(); // این خط باعث جلوگیری از ارور 409 میشه
+    await bot.telegram.deleteWebhook();
     await bot.launch();
     console.log("🤖 Bot launched with polling");
   } catch (err) {
     console.error("❌ Bot failed to launch:", err);
   }
-  const http = require("http");
+})();
 
+// Keep-alive server for Render
 const port = process.env.PORT || 3000;
-
 http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain" });
   res.end("Bot is running\n");
 }).listen(port);
-
 console.log(`🌐 Keep-alive server is running on port ${port}`);
-
-})();
