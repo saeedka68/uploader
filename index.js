@@ -1,4 +1,4 @@
-const { Telegraf, Markup } = require("telegraf");
+const { Telegraf } = require("telegraf");
 const { google } = require("googleapis");
 const fs = require("fs");
 const axios = require("axios");
@@ -7,6 +7,7 @@ const http = require("http");
 
 const bot = new Telegraf(process.env.BOT_TOKEN);
 const MY_TELEGRAM_ID = parseInt(process.env.MY_TELEGRAM_ID);
+const TELEGRAM_LIMIT = 20 * 1024 * 1024; // سقف دانلود ربات‌ها در تلگرام
 
 // Google Drive setup
 const credentials = JSON.parse(process.env.GOOGLE_CREDENTIALS);
@@ -21,167 +22,178 @@ const drive = google.drive({ version: "v3", auth });
 
 // Access control middleware
 bot.use((ctx, next) => {
-  if (ctx.from.id !== MY_TELEGRAM_ID) {
+  if (!ctx.from || ctx.from.id !== MY_TELEGRAM_ID) {
     return ctx.reply("❌ دسترسی غیرمجاز");
   }
   return next();
 });
 
-async function downloadFileWithProgress(ctx, fileUrl, destPath, progressMsgId) {
-  return new Promise((resolve, reject) => {
-    axios({
-      url: fileUrl,
-      method: "GET",
-      responseType: "stream",
-    })
-      .then((response) => {
-        const totalLength = response.headers["content-length"];
-        let downloadedLength = 0;
-        let lastPercent = 0;
+// ---------- Progress UI ----------
+const STAGES = ["دریافت فایل از تلگرام", "آپلود به گوگل درایو", "ساخت لینک اشتراک"];
 
-        const writer = fs.createWriteStream(destPath);
+const bar = (p, len = 12) => {
+  const filled = Math.round((p / 100) * len);
+  return "▓".repeat(filled) + "░".repeat(len - filled);
+};
+const mb = (b) => (b / 1024 / 1024).toFixed(1);
 
-        response.data.on("data", (chunk) => {
-          downloadedLength += chunk.length;
-          const percent = Math.floor((downloadedLength / totalLength) * 100);
-          if (percent !== lastPercent && percent % 10 === 0) {
-            lastPercent = percent;
-            ctx.telegram.editMessageText(
-              ctx.chat.id,
-              progressMsgId,
-              null,
-              `⬇️ دانلود فایل: ${percent}%`,
-            );
-          }
-        });
+function createTracker(ctx, msgId, fileName) {
+  let lastText = "";
+  let lastEdit = 0;
+  let startTime = Date.now();
 
-        response.data.pipe(writer);
+  return async function update(stage, percent, done, total, force = false) {
+    const now = Date.now();
+    if (!force && now - lastEdit < 1500) return; // جلوگیری از rate limit
 
-        writer.on("finish", () => resolve());
-        writer.on("error", (err) => reject(err));
-      })
-      .catch(reject);
-  });
-}
+    const lines = STAGES.map((s, i) => {
+      if (i < stage) return `✅ ${s}`;
+      if (i === stage) return `⏳ ${s}`;
+      return `⬜ ${s}`;
+    });
 
-async function uploadFileWithProgress(ctx, filePath, fileName, progressMsgId) {
-  return new Promise(async (resolve, reject) => {
-    const fileSize = fs.statSync(filePath).size;
-    let uploadedBytes = 0;
-    let lastPercent = 0;
-
-    const media = {
-      body: fs.createReadStream(filePath).on("data", (chunk) => {
-        uploadedBytes += chunk.length;
-        const percent = Math.floor((uploadedBytes / fileSize) * 100);
-        if (percent !== lastPercent && percent % 10 === 0) {
-          lastPercent = percent;
-          ctx.telegram.editMessageText(
-            ctx.chat.id,
-            progressMsgId,
-            null,
-            `☁️ آپلود فایل: ${percent}%`,
-          );
-        }
-      }),
-    };
-
-    try {
-      const res = await drive.files.create({
-        requestBody: { name: fileName },
-        media,
-        fields: "id",
-      });
-
-      await drive.permissions.create({
-        fileId: res.data.id,
-        requestBody: {
-          role: "reader",
-          type: "anyone",
-        },
-      });
-
-      resolve(res.data.id);
-    } catch (err) {
-      reject(err);
+    let text = `📄 ${fileName}\n\n${lines.join("\n")}\n\n`;
+    text += `مرحله ${Math.min(stage + 1, STAGES.length)} از ${STAGES.length}\n`;
+    text += `${bar(percent)} ${percent}%`;
+    if (total) {
+      const elapsed = (now - startTime) / 1000;
+      const speed = elapsed > 0 ? done / 1024 / elapsed : 0;
+      text += `\n📦 ${mb(done)} / ${mb(total)} MB`;
+      if (speed > 0) text += `  •  ${speed.toFixed(0)} KB/s`;
     }
+
+    if (text === lastText) return;
+    lastText = text;
+    lastEdit = now;
+    try {
+      await ctx.telegram.editMessageText(ctx.chat.id, msgId, null, text);
+    } catch (e) {
+      // خطاهای message is not modified / rate limit را نادیده می‌گیریم
+    }
+  };
+}
+
+// ---------- Download ----------
+async function downloadFile(fileUrl, destPath, knownSize, onProgress) {
+  const response = await axios({ url: fileUrl, method: "GET", responseType: "stream" });
+  const total = parseInt(response.headers["content-length"]) || knownSize || 0;
+  let downloaded = 0;
+
+  return new Promise((resolve, reject) => {
+    const writer = fs.createWriteStream(destPath);
+    response.data.on("data", (chunk) => {
+      downloaded += chunk.length;
+      const percent = total ? Math.min(100, Math.floor((downloaded / total) * 100)) : 0;
+      onProgress(percent, downloaded, total);
+    });
+    response.data.pipe(writer);
+    writer.on("finish", resolve);
+    writer.on("error", reject);
+    response.data.on("error", reject);
   });
 }
 
-// Handle messages with file uploads
-bot.on("message", async (ctx) => {
-  try {
-    let fileId, fileName;
+// ---------- Upload ----------
+async function uploadFile(filePath, fileName, onProgress) {
+  const total = fs.statSync(filePath).size;
 
-    if (ctx.message.document) {
-      fileId = ctx.message.document.file_id;
-      fileName = ctx.message.document.file_name;
-    } else if (ctx.message.photo) {
-      const photo = ctx.message.photo.at(-1);
+  const res = await drive.files.create(
+    {
+      requestBody: { name: fileName },
+      media: { body: fs.createReadStream(filePath) },
+      fields: "id",
+    },
+    {
+      onUploadProgress: (evt) => {
+        const sent = evt.bytesRead || 0;
+        const percent = total ? Math.min(100, Math.floor((sent / total) * 100)) : 0;
+        onProgress(percent, sent, total);
+      },
+    },
+  );
+  return res.data.id;
+}
+
+// ---------- Handler ----------
+bot.on("message", async (ctx) => {
+  let tempPath;
+  try {
+    let fileId, fileName, fileSize;
+    const m = ctx.message;
+
+    if (m.document) {
+      fileId = m.document.file_id;
+      fileName = m.document.file_name || `file_${m.document.file_unique_id}`;
+      fileSize = m.document.file_size;
+    } else if (m.photo) {
+      const photo = m.photo.at(-1);
       fileId = photo.file_id;
       fileName = `photo_${photo.file_unique_id}.jpg`;
-    } else if (ctx.message.video) {
-      fileId = ctx.message.video.file_id;
-      fileName =
-        ctx.message.video.file_name ||
-        `video_${ctx.message.video.file_unique_id}.mp4`;
-    } else if (ctx.message.audio) {
-      fileId = ctx.message.audio.file_id;
-      fileName =
-        ctx.message.audio.file_name ||
-        `audio_${ctx.message.audio.file_unique_id}.mp3`;
-    } else if (ctx.message.voice) {
-      fileId = ctx.message.voice.file_id;
-      fileName = `voice_${ctx.message.voice.file_unique_id}.ogg`;
-    } else if (ctx.message.video_note) {
-      fileId = ctx.message.video_note.file_id;
-      fileName = `video_note_${ctx.message.video_note.file_unique_id}.mp4`;
+      fileSize = photo.file_size;
+    } else if (m.video) {
+      fileId = m.video.file_id;
+      fileName = m.video.file_name || `video_${m.video.file_unique_id}.mp4`;
+      fileSize = m.video.file_size;
+    } else if (m.audio) {
+      fileId = m.audio.file_id;
+      fileName = m.audio.file_name || `audio_${m.audio.file_unique_id}.mp3`;
+      fileSize = m.audio.file_size;
+    } else if (m.voice) {
+      fileId = m.voice.file_id;
+      fileName = `voice_${m.voice.file_unique_id}.ogg`;
+      fileSize = m.voice.file_size;
+    } else if (m.video_note) {
+      fileId = m.video_note.file_id;
+      fileName = `video_note_${m.video_note.file_unique_id}.mp4`;
+      fileSize = m.video_note.file_size;
     } else {
-      return; // Skip if no supported file
+      return;
     }
 
-    const progressMsg = await ctx.reply("⬇️ در حال دانلود فایل...");
+    if (fileSize && fileSize > TELEGRAM_LIMIT) {
+      return ctx.reply(
+        `❌ حجم فایل (${mb(fileSize)} MB) بیشتر از سقف ۲۰ مگابایتی تلگرام برای ربات‌هاست.`,
+      );
+    }
 
+    const progressMsg = await ctx.reply("⏳ در حال شروع...");
+    const update = createTracker(ctx, progressMsg.message_id, fileName);
+
+    // مرحله ۱: دانلود
+    await update(0, 0, 0, fileSize, true);
     const fileLink = await ctx.telegram.getFileLink(fileId);
-    const tempPath = path.join(__dirname, fileName);
+    tempPath = path.join(__dirname, `${Date.now()}_${fileName}`);
+    await downloadFile(fileLink.href, tempPath, fileSize, (p, d, t) => update(0, p, d, t));
+    await update(0, 100, fileSize || 0, fileSize, true);
 
-    await downloadFileWithProgress(
-      ctx,
-      fileLink.href,
-      tempPath,
-      progressMsg.message_id,
-    );
+    // مرحله ۲: آپلود
+    await update(1, 0, 0, fileSize, true);
+    const uploadedId = await uploadFile(tempPath, fileName, (p, d, t) => update(1, p, d, t));
+    await update(1, 100, fileSize || 0, fileSize, true);
 
+    // مرحله ۳: اشتراک‌گذاری
+    await update(2, 50, 0, 0, true);
+    await drive.permissions.create({
+      fileId: uploadedId,
+      requestBody: { role: "reader", type: "anyone" },
+    });
+
+    const fileUrl = `https://drive.google.com/file/d/${uploadedId}/view`;
     await ctx.telegram.editMessageText(
       ctx.chat.id,
       progressMsg.message_id,
       null,
-      "☁️ در حال آپلود به گوگل درایو...",
+      `📄 ${fileName}\n\n✅ ${STAGES[0]}\n✅ ${STAGES[1]}\n✅ ${STAGES[2]}\n\n${bar(100)} 100%\n\n🎉 آپلود کامل شد!\n🔗 ${fileUrl}`,
     );
-
-    const uploadedFileId = await uploadFileWithProgress(
-      ctx,
-      tempPath,
-      fileName,
-      progressMsg.message_id,
-    );
-
-    const fileUrl = `https://drive.google.com/file/d/${uploadedFileId}/view`;
-    await ctx.telegram.editMessageText(
-      ctx.chat.id,
-      progressMsg.message_id,
-      null,
-      `✅ آپلود کامل شد!\n🔗 لینک:\n${fileUrl}`,
-    );
-
-    fs.unlinkSync(tempPath);
   } catch (err) {
     console.error(err);
     ctx.reply("❌ خطا در پردازش فایل");
+  } finally {
+    if (tempPath && fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
   }
 });
 
-// Launch bot with polling (no Express, no Webhook)
+// Launch bot with polling
 (async () => {
   try {
     await bot.telegram.deleteWebhook();
@@ -194,8 +206,10 @@ bot.on("message", async (ctx) => {
 
 // Keep-alive server for Render
 const port = process.env.PORT || 3000;
-http.createServer((req, res) => {
-  res.writeHead(200, { "Content-Type": "text/plain" });
-  res.end("Bot is running\n");
-}).listen(port);
+http
+  .createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("Bot is running\n");
+  })
+  .listen(port);
 console.log(`🌐 Keep-alive server is running on port ${port}`);
